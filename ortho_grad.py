@@ -1,39 +1,28 @@
-from keras.src import ops
-from keras.src.optimizers import optimizer
-import tensorflow as tf
+import math
 
-class Orthograd(optimizer.Optimizer):
-    def __init__(self, base_optimizer, **kwargs):
-        super().__init__(learning_rate=1.0, name="Orthograd_" + base_optimizer.name, **kwargs)
-        self.base_optimizer = base_optimizer
+import keras
+from keras import ops
 
-    def build(self, variables):
-        super().build(variables)
-        self.base_optimizer.build(variables)
+from gradient_filter import GradientFilter
 
-    def orthogonalize(self, var, grad):
-        g = tf.reshape(grad, (-1,))
-        w = tf.reshape(var, (-1,))
 
-        w_norm_sq = ops.tensordot(w, w, axes=1) + 1e-30
-        proj = ops.tensordot(w, g, axes=1) / w_norm_sq
-        g_ortho = g - proj * w
+@keras.saving.register_keras_serializable(package="Optimizers")
+class Orthograd(GradientFilter):
+    """Removes the part of each gradient that points along the weights.
 
-        g_norm = tf.norm(g, ord=2)
-        g_ortho_norm = tf.norm(g_ortho, 2) + 1e-30
-        g_ortho_norm_scaled = g_ortho * (g_norm / g_ortho_norm)
+    From "Grokking at the Edge of Numerical Stability", https://arxiv.org/abs/2501.04697
+    """
 
-        return tf.reshape(g_ortho_norm_scaled, grad.shape)
+    def __init__(self, base_optimizer, name=None):
+        super().__init__(base_optimizer, name=name or "Orthograd_" + base_optimizer.name)
 
-    def update_step(self, gradient, variable, learning_rate):
-        if gradient is None:
-            return
+    def filter_gradient(self, gradient, variable):
+        if math.prod(variable.shape) == 1:  # one number has no orthogonal direction
+            return gradient
+        g = ops.reshape(gradient, (-1,))
+        w = ops.reshape(ops.cast(variable, gradient.dtype), (-1,))
 
-        ortho_gradients = self.orthogonalize(variable, gradient)
-        self.base_optimizer.update_step(ortho_gradients, variable, self.base_optimizer.learning_rate)
-
-    def get_config(self):
-        config = super().get_config()
-        config.update({
-            "base_optimizer": self.base_optimizer,
-        })
+        g_ortho = g - w * (ops.sum(w * g) / (ops.sum(w * w) + 1e-30))
+        # keep the original gradient's length
+        g_ortho = g_ortho * (ops.norm(g) / (ops.norm(g_ortho) + 1e-30))
+        return ops.reshape(g_ortho, gradient.shape)

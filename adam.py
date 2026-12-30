@@ -1,8 +1,9 @@
-from keras.src import ops
-from keras.src.optimizers import optimizer
+import keras
+from keras import ops
 
 
-class Adam(optimizer.Optimizer):
+@keras.saving.register_keras_serializable(package="Optimizers")
+class Adam(keras.optimizers.Optimizer):
     def __init__(self,
                  learning_rate=1e-3,
                  beta_1=0.9,
@@ -20,6 +21,8 @@ class Adam(optimizer.Optimizer):
         self.epsilon = epsilon
 
     def build(self, variables):
+        if self.built:
+            return
         super().build(variables)
 
         self._momentums = []
@@ -62,8 +65,8 @@ class Adam(optimizer.Optimizer):
     def get_config(self):
         config = super().get_config()
         config.update({
-            "learning_rate": self.learning_rate,
             "beta_1": self.beta_1,
             "beta_2": self.beta_2,
             "epsilon": self.epsilon,
         })
+        return config

@@ -65,9 +65,9 @@ optimizer = Orthograd(Muon(1e-2,
                            weight_decay=1e-3,
                            adam_lr_ratio=0.1,
                            use_nadam=False,
-                   exclude_layers=["in", "out"]))
+                   exclude_layers=["in/", "out/"]))
 # optimizer = Orthograd(Grokfast_EMA(Muon(1e-3, weight_decay=None,
-#                    exclude_layers=["in", "out"]))) # must be in this order.
+#                    exclude_layers=["in/", "out/"]))) # must be in this order.
 
 model.compile(
     optimizer=optimizer,

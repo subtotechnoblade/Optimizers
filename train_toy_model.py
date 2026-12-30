@@ -31,9 +31,8 @@ model = create_model()
 optim = Muon(learning_rate=1e-2,
              adam_lr_ratio=1,
              use_nadam=True,
-             nesterov=1,
+             nesterov=True,
              # exclude_layers=["out"],
-             use_caution=0,
              weight_decay=0.004,
              )
 # optim = Adam(learning_rate=1e-3)

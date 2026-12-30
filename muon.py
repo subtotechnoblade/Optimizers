@@ -1,219 +1,171 @@
-import tensorflow as tf
-from keras.src import ops
-from keras.src.optimizers import optimizer
+import math
 import re
 
+import keras
+from keras import ops
 
-# based on https://kellerjordan.github.io/posts/muon/
-class Muon(optimizer.Optimizer):
+
+@keras.saving.register_keras_serializable(package="Optimizers")
+class Muon(keras.optimizers.Optimizer):
+    """Muon for hidden weight matrices, Adam or Nadam for everything else.
+
+    Based on https://kellerjordan.github.io/posts/muon/
+
+    One Muon step for a weight matrix W with gradient g:
+        1. m = beta * m + (1 - beta) * g            momentum
+        2. u = beta * m + (1 - beta) * g            Nesterov look-ahead (or just u = m)
+        3. u = orthogonalize(u)                     push every singular value towards 1
+        4. W = W - lr * scale * u
+
+    2D and 4D weights use Muon, which means Dense and Conv2D kernels in most models.
+    Biases, norms, embeddings, 3D attention kernels and anything matching `exclude_layers`
+    use Adam or Nadam. Always list your input and output layers in `exclude_layers`.
+
+    scaling:
+        "moonlight": 0.2 * sqrt(max(fan_in, fan_out)), so Adam-sized learning rates work.
+        "keller":    sqrt(max(1, fan_out / fan_in)), the original. Use lr around 0.02.
+    """
+
     def __init__(self,
                  learning_rate=1e-3,
                  adam_lr_ratio=1.0,
-                 use_nadam=False,
+                 use_nadam=True,
                  weight_decay=0.004,
-                 exclude_layers=[],
+                 exclude_layers=None,
                  exclude_embeddings=True,
-                 nesterov=True,  # uses nesterov momentum in muon
-                 adam_beta_1=0.90,
+                 nesterov=True,
+                 adam_beta_1=0.9,
                  adam_beta_2=0.995,
-                 muon_beta=0.95,  # muon momentum
+                 muon_beta=0.95,
                  muon_a=3.4445,
                  muon_b=-4.7750,
                  muon_c=2.0315,
-                 ns_steps=6,
+                 ns_steps=5,
+                 scaling="moonlight",
                  epsilon=1e-8,
                  name="Muon",
                  **kwargs):
-        super().__init__(learning_rate=learning_rate, name=name, **kwargs)
+        if scaling not in ("moonlight", "keller"):
+            raise ValueError(f'scaling must be "moonlight" or "keller", got {scaling!r}')
+        # Keras applies the weight decay itself, before update_step.
+        super().__init__(learning_rate=learning_rate, weight_decay=weight_decay, name=name, **kwargs)
         self.adam_lr_ratio = adam_lr_ratio
         self.use_nadam = use_nadam
-        self.weight_decay = weight_decay
-
-        self.exclude_layers = exclude_layers
+        self.exclude_layers = list(exclude_layers or [])
         self.exclude_embeddings = exclude_embeddings
-
         self.nesterov = nesterov
         self.adam_beta_1 = adam_beta_1
         self.adam_beta_2 = adam_beta_2
-
         self.muon_beta = muon_beta
         self.muon_a = muon_a
         self.muon_b = muon_b
         self.muon_c = muon_c
-
         self.ns_steps = ns_steps
+        self.scaling = scaling
         self.epsilon = epsilon
 
-    def _should_use_adamw(self, variable):
-        """Determine if AdamW should be used for this variable."""
-        # Check dimensionality - any {0,1}-D parameters should use AdamW
-        if len(variable.shape) < 2:
-            return True
-
-        var_name = variable.path.lower()
-        if "bias" in var_name:
-            return True
-
-        # Check if variable is from embedding layer (by name pattern)
-        if self.exclude_embeddings:
-            if 'embedding' in var_name:
-                return True
-
-        # Check if variable matches any exclude layer patterns
-        for pattern in self.exclude_layers:
-            if re.search(pattern, variable.path):
-                return True
-
-        # Default to Muon for 2D, 3D, 4D variables that don't match exclusions
-        return False
+    def _uses_muon(self, variable):
+        if len(variable.shape) not in (2, 4):
+            return False
+        if "bias" in variable.path.split("/")[-1]:  # attention biases are 2D
+            return False
+        if self.exclude_embeddings and "embedding" in variable.path.lower():
+            return False
+        return not any(re.search(pattern, variable.path) for pattern in self.exclude_layers)
 
     def build(self, variables):
+        if self.built:
+            return
         super().build(variables)
-        self.adam_momentums = []
-        self.adam_velocities = []
-
-        self.muon_momentums = []
+        self._momentums = []
+        self._velocities = []  # None marks a Muon variable, since Muon has no second moment
         for var in variables:
-            if self._should_use_adamw(var):
-                self.adam_momentums.append(self.add_variable_from_reference(var, "adam_momentum"))
-                self.adam_velocities.append(self.add_variable_from_reference(var, "adam_velocity"))
-                self.muon_momentums.append(None)
-
-            else:
-                self.muon_momentums.append(self.add_variable_from_reference(var, "muon_momentum"))
-                self.adam_momentums.append(None)
-                self.adam_velocities.append(None)
-
-    def apply_weight_decay(self, variable, learning_rate):
-        weight_decay = ops.cast(self.weight_decay, dtype=variable.dtype)
-        learning_rate = ops.cast(learning_rate, dtype=variable.dtype)
-        variable.assign_sub(learning_rate * weight_decay * variable)
-
-    def auto_transpose(self, X):  # transposes the last two axis regardless of the dim in front
-        if X.ndim == 2:
-            return ops.transpose(X, axes=[1, 0])
-        ndim = X.ndim
-        return ops.transpose(X, axes=[*range(ndim - 2), ndim - 1, ndim - 2])
-
-    def zeropower_via_newtonschulz5(self, G, epsilon=1e-7):  # from KellerJordan's implementation
-        tf.debugging.assert_greater_equal(tf.rank(G), 2)
-        X = ops.cast(G, tf.bfloat16)
-
-        is_transposed = False
-        if G.shape[-2] > G.shape[-1]:
-            X = self.auto_transpose(X)
-            is_transposed = True
-
-        norm = tf.norm(X, ord="fro", axis=[-2, -1], keepdims=True) + epsilon
-        X = X / norm
-
-        for _ in range(self.ns_steps):
-            X_t = ops.transpose(X, [1, 0])
-            A = ops.matmul(X, X_t)
-            B = self.muon_b * A + self.muon_c * (ops.matmul(A, A))
-            X = self.muon_a * X + ops.matmul(B, X)
-
-        if is_transposed:
-            X = self.auto_transpose(X)
-
-        return ops.cast(X, tf.float32)
-
-    def muon_update(self, variable, gradient, learning_rate):
-        muon_beta = ops.cast(self.muon_beta, variable.dtype)
-
-        muon_m = self.muon_momentums[self._get_variable_index(variable)]
-        muon_m_update = muon_beta * muon_m + gradient * (1 - muon_beta)
-        muon_m.assign(muon_m_update)
-
-        update = gradient * (1 - muon_m_update) + muon_m_update * muon_beta if self.nesterov else muon_m_update
-        # for some reason, using grad * (1 - beta) + update * beta doesn't work
-
-        is_reshaped = False
-        if update.ndim > 2:
-            shape = ops.shape(update)
-            update = ops.reshape(update, (shape[0], -1))
-            is_reshaped = True
-
-        update = self.zeropower_via_newtonschulz5(update)
-
-        grad_shape = tf.shape(gradient)
-        d_in = ops.cast(grad_shape[-1], dtype=tf.float32)
-        d_out = ops.cast(grad_shape[-2], dtype=tf.float32)
-        scaling_factor = ops.sqrt(ops.maximum(1.0, d_out / d_in))
-        update *= scaling_factor
-
-        if is_reshaped:
-            update = tf.reshape(update, shape)
-
-        final_u = update * learning_rate
-
-        return final_u
-
-    def adam_update(self, variable, gradient, learning_rate):
-        epsilon = ops.cast(self.epsilon, variable.dtype)
-        its = ops.cast(self.iterations + 1, variable.dtype)
-
-        adam_beta_1 = ops.cast(self.adam_beta_1, variable.dtype)
-        adam_beta_2 = ops.cast(self.adam_beta_2, variable.dtype)
-        m = self.adam_momentums[self._get_variable_index(variable)]
-        v = self.adam_velocities[self._get_variable_index(variable)]
-
-        m_update = adam_beta_1 * m + (1 - adam_beta_1) * gradient
-
-        v_update = adam_beta_2 * v + (1 - adam_beta_2) * ops.square(gradient)
-
-        # bias correction
-        beta_1_t = ops.power(adam_beta_1, its)
-        beta_2_t = ops.power(adam_beta_2, its)
-
-        m_hat = m_update / (1.0 - beta_1_t)
-        v_hat = v_update / (1.0 - beta_2_t)
-
-        if self.use_nadam:
-            nesterov = (m_hat * adam_beta_1) + ((1.0 - adam_beta_1) * gradient) / (1.0 - beta_1_t)
-            u = nesterov / (ops.sqrt(v_hat) + epsilon)
-        else:
-            u = m_hat / (ops.sqrt(v_hat) + epsilon)
-
-        final_u = u * learning_rate
-
-        m.assign(m_update)
-        v.assign(v_update)
-        return final_u
+            self._momentums.append(self.add_variable_from_reference(var, "momentum"))
+            self._velocities.append(
+                None if self._uses_muon(var) else self.add_variable_from_reference(var, "velocity"))
 
     def update_step(self, gradient, variable, learning_rate):
-        if gradient is None:
-            return
-        muon_learning_rate = ops.cast(learning_rate, variable.dtype)
-        adam_learning_rate = self.adam_lr_ratio * muon_learning_rate
+        index = self._get_variable_index(variable)
+        m, v = self._momentums[index], self._velocities[index]
+        # Embedding gradients arrive sparse, and reshape makes them dense.
+        gradient = ops.cast(ops.reshape(gradient, variable.shape), variable.dtype)
+        lr = ops.cast(learning_rate, variable.dtype)
 
-        if self.muon_momentums[self._get_variable_index(variable)] is not None:
-            self.apply_weight_decay(variable, muon_learning_rate)
-            update = self.muon_update(variable, gradient, muon_learning_rate)
-            variable.assign_sub(update)
+        if v is None:
+            update = self._muon_update(gradient, m)
         else:
-            self.apply_weight_decay(variable, adam_learning_rate)
-            update = self.adam_update(variable, gradient, adam_learning_rate)
-            variable.assign_sub(update)
+            update = self._adam_update(gradient, m, v)
+            lr = lr * self.adam_lr_ratio
+        self.assign_sub(variable, lr * update)
+
+    def _muon_update(self, gradient, m):
+        beta = self.muon_beta
+        self.assign(m, beta * m + (1 - beta) * gradient)
+        update = beta * m + (1 - beta) * gradient if self.nesterov else ops.convert_to_tensor(m)
+
+        # Keras keeps the output size last: Dense is (in, out), Conv2D is (h, w, in, out).
+        # Flattening everything else gives a (fan_in, fan_out) matrix.
+        shape = gradient.shape
+        fan_in, fan_out = math.prod(shape[:-1]), shape[-1]
+        update = self._orthogonalize(ops.reshape(update, (fan_in, fan_out)))
+
+        if self.scaling == "moonlight":
+            scale = 0.2 * math.sqrt(max(fan_in, fan_out))
+        else:
+            scale = math.sqrt(max(1.0, fan_out / fan_in))
+        return ops.reshape(update, shape) * scale
+
+    def _orthogonalize(self, x):
+        """Newton-Schulz iteration, which avoids computing an SVD."""
+        tall = x.shape[0] > x.shape[1]
+        if tall:  # work on the smaller of the two square matrices
+            x = ops.transpose(x)
+        x = x / (ops.sqrt(ops.sum(ops.square(x))) + 1e-7)
+        for _ in range(self.ns_steps):
+            a = ops.matmul(x, ops.transpose(x))
+            b = self.muon_b * a + self.muon_c * ops.matmul(a, a)
+            x = self.muon_a * x + ops.matmul(b, x)
+        return ops.transpose(x) if tall else x
+
+    def _adam_update(self, gradient, m, v):
+        beta_1, beta_2 = self.adam_beta_1, self.adam_beta_2
+        step = ops.cast(self.iterations + 1, gradient.dtype)
+        correction_1 = 1 - ops.power(ops.cast(beta_1, gradient.dtype), step)
+        correction_2 = 1 - ops.power(ops.cast(beta_2, gradient.dtype), step)
+
+        self.assign(m, beta_1 * m + (1 - beta_1) * gradient)
+        self.assign(v, beta_2 * v + (1 - beta_2) * ops.square(gradient))
+
+        direction = beta_1 * m + (1 - beta_1) * gradient if self.use_nadam else m
+        return (direction / correction_1) / (ops.sqrt(v / correction_2) + self.epsilon)
+
+    def _apply_weight_decay(self, variables):
+        # Keras decays by learning_rate * weight_decay. Adam variables have their own
+        # learning rate, so they need the same ratio on their decay.
+        if self.weight_decay is None:
+            return
+        weight_decay = self.weight_decay
+        super()._apply_weight_decay([v for v in variables if self._uses_muon(v)])
+        self.weight_decay = weight_decay * self.adam_lr_ratio
+        super()._apply_weight_decay([v for v in variables if not self._uses_muon(v)])
+        self.weight_decay = weight_decay
 
     def get_config(self):
         config = super().get_config()
         config.update({
-            "learning_rate": self.learning_rate,
             "adam_lr_ratio": self.adam_lr_ratio,
             "use_nadam": self.use_nadam,
-            "nesterov": self.nesterov,
-            "weight_decay": self.weight_decay,
             "exclude_layers": self.exclude_layers,
             "exclude_embeddings": self.exclude_embeddings,
-
+            "nesterov": self.nesterov,
             "adam_beta_1": self.adam_beta_1,
             "adam_beta_2": self.adam_beta_2,
-
             "muon_beta": self.muon_beta,
             "muon_a": self.muon_a,
             "muon_b": self.muon_b,
             "muon_c": self.muon_c,
             "ns_steps": self.ns_steps,
+            "scaling": self.scaling,
             "epsilon": self.epsilon,
         })
+        return config
